@@ -87,7 +87,7 @@ stored snapshots in the Account Repository. `OpenAIBackendAPI.get_account_pricin
 owns the upstream read-only protocol (`/backend-api/me`,
 `/backend-api/accounts/check/v4-2023-04-27`,
 `/backend-api/checkout_pricing_config/configs/{country}` with `/backend-anon/`
-and `US` rollout-gate fallbacks, and `/backend-api/promo_campaign/check_coupon`
+and `US` unsupported-country fallbacks, and `/backend-api/promo_campaign/check_coupon`
 for `team-1-month-free` and `plus-1-month-free`). `account_view` projects
 ready-to-render regional currency labels, Plus and Business monthly quotes,
 promotional eligibility states, and sanitized error diagnostics without

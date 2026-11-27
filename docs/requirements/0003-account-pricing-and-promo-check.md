@@ -85,9 +85,8 @@ Uses [`../../CONTEXT.md`](../../CONTEXT.md) terms (`Upstream Account`,
   2. Reads `/backend-api/accounts/check/v4-2023-04-27` to obtain account
      feature gates (such as `pricing_rollout_gate` and `plus_intro_offer` flags).
   3. Reads `/backend-api/checkout_pricing_config/configs/{country}` (falling
-     back to `/backend-anon/checkout_pricing_config/configs/{country}` when
-     needed, and falling back to `US` when a regional `pricing_rollout_gate` is
-     present and absent from non-empty account features) to extract currency,
+     back to `/backend-anon/checkout_pricing_config/configs/{country}` and then
+     `US` if a country configuration is unavailable) to extract currency,
      Plus monthly price, Business standard/premium monthly seat prices, and
      regional promo definitions.
   4. Reads `/backend-api/promo_campaign/check_coupon?coupon=team-1-month-free&is_coupon_from_query_param=false`

@@ -659,23 +659,25 @@ class OpenAIBackendAPI:
         return round(numeric, 4)
 
     @staticmethod
-    def _parse_coupon_state(payload: dict[str, Any] | None) -> str:
+    def _parse_coupon_state(payload: dict[str, Any] | None) -> tuple[str, str]:
         if payload is None:
-            return "ineligible"
-        state = str(payload.get("state") or "").strip().lower()
-        redemption = payload.get("redemption")
-        redeemed_at = (
-            str(redemption.get("redeemed_at") or "").strip()
-            if isinstance(redemption, dict)
-            else ""
+            return "ineligible", ""
+        source = (
+            payload.get("promo_campaign")
+            if isinstance(payload.get("promo_campaign"), dict)
+            else payload
         )
-        if state == "eligible":
-            return "eligible"
-        if redeemed_at or state in {"redeemed", "already_redeemed"}:
-            return "redeemed"
-        if state in {"not_eligible", "ineligible", "expired", "invalid", "unavailable"}:
-            return "ineligible"
-        raise PricingSnapshotInvalidError("上游促销资格状态无效")
+        state = str(source.get("state") or source.get("status") or "").strip().lower()
+        safe_state = state if re.fullmatch(r"[a-z0-9_-]{1,64}", state) else ""
+        redemption = source.get("redemption")
+        if not isinstance(redemption, dict):
+            redemption = payload.get("redemption") if isinstance(payload.get("redemption"), dict) else {}
+        redeemed_at = str(redemption.get("redeemed_at") or "").strip()
+        if state == "eligible" or source.get("is_eligible") is True:
+            return "eligible", safe_state or "eligible"
+        if redeemed_at or "redeem" in state:
+            return "redeemed", safe_state or "redeemed"
+        return "ineligible", safe_state
 
     def _request_pricing_json(
         self,
@@ -717,7 +719,7 @@ class OpenAIBackendAPI:
             status_code = int(response.status_code)
             if include_auth and status_code == 401:
                 raise InvalidAccessTokenError("套餐与优惠接口认证失败 (HTTP 401)")
-            if allow_not_found and status_code in {400, 403, 404}:
+            if allow_not_found and status_code in {400, 403, 404, 422}:
                 return None, raw_headers
             if not 200 <= status_code < 300:
                 raise UpstreamHTTPError(path, status_code, "pricing request failed")
@@ -806,17 +808,17 @@ class OpenAIBackendAPI:
                 cfg_payload, _ = self._request_pricing_json(
                     f"/backend-anon/checkout_pricing_config/configs/{target_country}",
                     timeout_secs=step_timeout(),
+                    allow_not_found=target_country != "US",
                     include_auth=False,
                 )
+            if cfg_payload is None and target_country != "US":
+                return fetch_currency_config("US")
             currency_cfg = (cfg_payload or {}).get("currency_config")
             if not isinstance(currency_cfg, dict):
                 raise PricingSnapshotInvalidError("上游地区定价配置格式无效")
             return currency_cfg
 
         currency_cfg = fetch_currency_config(country)
-        rollout_gate = str(currency_cfg.get("pricing_rollout_gate") or "").strip().lower()
-        if rollout_gate and country != "US" and has_features_list and features and rollout_gate not in features:
-            currency_cfg = fetch_currency_config("US")
 
         currency_code = str(currency_cfg.get("symbol_code") or "USD").strip().upper()
         if not re.fullmatch(r"[A-Z]{3}", currency_code):
@@ -863,18 +865,23 @@ class OpenAIBackendAPI:
             timeout_secs=step_timeout(),
             allow_not_found=True,
         )
-        business_promo_state = self._parse_coupon_state(team_coupon_payload)
+        business_promo_state, business_promo_raw_state = self._parse_coupon_state(team_coupon_payload)
 
-        plus_coupon_payload, _ = self._request_pricing_json(
-            "/backend-api/promo_campaign/check_coupon?coupon=plus-1-month-free&is_coupon_from_query_param=false",
-            resolved_account_id,
-            timeout_secs=step_timeout(),
-            allow_not_found=True,
-        )
-        plus_coupon_state = (
+        try:
+            plus_coupon_payload, _ = self._request_pricing_json(
+                "/backend-api/promo_campaign/check_coupon?coupon=plus-1-month-free&is_coupon_from_query_param=false",
+                resolved_account_id,
+                timeout_secs=step_timeout(),
+                allow_not_found=True,
+            )
+        except InvalidAccessTokenError:
+            raise
+        except Exception:
+            plus_coupon_payload = None
+        plus_coupon_state, _ = (
             self._parse_coupon_state(plus_coupon_payload)
             if plus_coupon_payload is not None
-            else "ineligible"
+            else ("ineligible", "")
         )
         promos_cfg = currency_cfg.get("promos")
         promos_cfg = promos_cfg if isinstance(promos_cfg, dict) else {}
@@ -889,10 +896,8 @@ class OpenAIBackendAPI:
         else:
             intro_3m = promos_cfg.get("plus_intro_offer_3m")
             intro_12m = promos_cfg.get("plus_intro_offer_12m")
-            has_intro_3m_gate = bool(
-                features.intersection({"plus_intro_offer_3m", "is_plus_intro_offer_enabled", "plus_intro_offer"})
-            )
-            has_intro_12m_gate = "plus_intro_offer_12m" in features
+            has_intro_3m_gate = any("plus_intro" in f and "12m" not in f for f in features)
+            has_intro_12m_gate = any("plus_intro" in f and "12m" in f for f in features)
             if has_intro_3m_gate and isinstance(intro_3m, dict) and intro_3m.get("enabled") is True:
                 offer_amount = self._parse_non_negative_amount(intro_3m.get("amount"))
                 if offer_amount is not None:
@@ -924,6 +929,7 @@ class OpenAIBackendAPI:
             "business_premium_monthly_amount": business_premium_monthly_amount,
             "business_promo_coupon": "team-1-month-free",
             "business_promo_state": business_promo_state,
+            "business_promo_raw_state": business_promo_raw_state,
         }
 
     def _get_conversation_init(self) -> Dict[str, Any]:

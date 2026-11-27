@@ -336,6 +336,7 @@ def _valid_pricing_snapshot(raw: object) -> dict[str, Any] | None:
         "business_monthly_tax": _text(raw.get("business_monthly_tax")).lower(),
         "business_premium_monthly_amount": _finite_amount(raw.get("business_premium_monthly_amount")),
         "business_promo_state": business_promo_state,
+        "business_promo_raw_state": _text(raw.get("business_promo_raw_state")).lower()[:64],
     }
 
 
@@ -498,8 +499,14 @@ def _pricing(account: dict[str, Any], credential_lifecycle: dict[str, Any]) -> d
         business_promo_label = "已兑换 (team-1-month-free)"
         business_promo_tone = "warning"
     else:
+        raw_reason = snapshot["business_promo_raw_state"]
+        reason_suffix = (
+            f" · {raw_reason}"
+            if raw_reason and raw_reason not in {"not_eligible", "ineligible"}
+            else ""
+        )
         business_label = f"{base_business}{premium_suffix}"
-        business_promo_label = "不符合 (team-1-month-free)"
+        business_promo_label = f"不符合 (team-1-month-free{reason_suffix})"
         business_promo_tone = "neutral"
 
     return {
