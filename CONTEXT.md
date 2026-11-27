@@ -31,6 +31,14 @@ new memories may be saved after a successful clear. AccountService stores only
 the outcome metadata, never the upstream memory contents, in the Account Repository.
 _Avoid_: Current empty memory, disabling memory, deleting local Studio history
 
+**Upstream Account Pricing Snapshot**:
+The last confirmed regional Plus and Business monthly pricing configuration and
+account promotional eligibility (including `team-1-month-free` and Plus
+introductory offers) observed through the account's configured egress, together
+with its confirmation time. Its `promo`, `standard`, or `unknown` state is
+independent of the latest pricing query error outcome.
+_Avoid_: Live checkout session, redeemed subscription, hardcoded currency map
+
 **Account Processing Concurrency**:
 The process-wide capacity limit shared by Upstream Account batch tasks. Remote maintenance, including AT renewal, account and quota synchronization, import verification, and background checks, consumes one slot per active account. A local atomic batch mutation, including import save, enable, disable, reset, delete, and group binding, consumes one slot for the complete batch.
 _Avoid_: Image generation concurrency, import batch size

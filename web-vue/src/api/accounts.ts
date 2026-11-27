@@ -17,6 +17,9 @@ export type AccountMemoryState = 'enabled' | 'disabled' | 'unknown'
 export type AccountMemoryFilter = 'all' | AccountMemoryState
 export type AccountMemoryClearStatus = 'never' | 'verified' | 'pending' | 'failed'
 export type AccountMemoryAction = 'enable_memory' | 'disable_memory' | 'refresh_memory' | 'clear_memory'
+export type AccountPricingState = 'promo' | 'standard' | 'unknown'
+export type AccountPricingFilter = 'all' | AccountPricingState
+export type AccountPromoState = 'eligible' | 'ineligible' | 'redeemed' | 'unknown'
 
 export interface Account {
   id: string
@@ -67,6 +70,25 @@ export interface Account {
   memory_cleared_at: number | null
   memory_clear_error: string
   memory_actions: { key: AccountMemoryAction; label: string }[]
+  pricing_state: AccountPricingState
+  pricing_label: string
+  pricing_tone: AccountPresentationTone
+  pricing_region_label: string
+  pricing_plus_label: string
+  pricing_plus_promo_state: AccountPromoState
+  pricing_plus_promo_label: string
+  pricing_plus_promo_tone: AccountPresentationTone
+  pricing_business_label: string
+  pricing_business_promo_state: AccountPromoState
+  pricing_business_promo_label: string
+  pricing_business_promo_tone: AccountPresentationTone
+  pricing_checked_at: number | null
+  pricing_operation_status: 'verified' | 'failed' | ''
+  pricing_operation_label: string
+  pricing_operation_tone: AccountPresentationTone
+  pricing_operation_error: string
+  pricing_operation_at?: number | null
+  can_query_pricing: boolean
   refresh_token_invalid_at?: number | null
   last_token_refresh_at?: number | null
   last_token_refresh_error?: string | null
@@ -277,6 +299,7 @@ export type AccountListParams = {
   status?: 'all' | AccountStatusCategory
   group_id?: string
   memory_state?: AccountMemoryFilter
+  pricing_state?: AccountPricingFilter
 }
 
 export type AccountSelectionScope = {
@@ -287,6 +310,7 @@ export type AccountSelectionScope = {
   status?: 'all' | AccountStatusCategory
   group_id?: string
   memory_state?: AccountMemoryFilter
+  pricing_state?: AccountPricingFilter
 }
 
 export type AccountSelectionTarget = readonly string[] | AccountSelectionScope
@@ -464,6 +488,29 @@ function validateAccountMemoryProjection<T extends Account>(account: T): T {
   ) {
     throw new Error('账号响应缺少有效的记忆状态投影')
   }
+  const promoStates: readonly string[] = ['eligible', 'ineligible', 'redeemed', 'unknown']
+  if (
+    !['promo', 'standard', 'unknown'].includes(account.pricing_state)
+    || !cleanString(account.pricing_label)
+    || !tones.includes(account.pricing_tone)
+    || !cleanString(account.pricing_region_label)
+    || !cleanString(account.pricing_plus_label)
+    || !promoStates.includes(account.pricing_plus_promo_state)
+    || !cleanString(account.pricing_plus_promo_label)
+    || !tones.includes(account.pricing_plus_promo_tone)
+    || !cleanString(account.pricing_business_label)
+    || !promoStates.includes(account.pricing_business_promo_state)
+    || !cleanString(account.pricing_business_promo_label)
+    || !tones.includes(account.pricing_business_promo_tone)
+    || !(account.pricing_checked_at === null || Number.isFinite(account.pricing_checked_at))
+    || !['', 'verified', 'failed'].includes(account.pricing_operation_status)
+    || typeof account.pricing_operation_label !== 'string'
+    || !tones.includes(account.pricing_operation_tone)
+    || typeof account.pricing_operation_error !== 'string'
+    || typeof account.can_query_pricing !== 'boolean'
+  ) {
+    throw new Error('账号响应缺少有效的套餐报价投影')
+  }
   return account
 }
 
@@ -480,6 +527,7 @@ async function pollAccountOperation(
     | '/api/accounts/sync'
     | '/api/accounts/refresh-access-token'
     | '/api/accounts/memory'
+    | '/api/accounts/pricing'
     | '/api/accounts/batch-update'
     | '/api/accounts',
   target: AccountSelectionTarget,
@@ -834,6 +882,12 @@ export const accountsApi = {
     targetCount,
     extraPayload: { action },
   }),
+
+  pricingWithProgress: (
+    target: AccountSelectionTarget,
+    onProgress?: (progress: AccountOperationProgress) => void,
+    targetCount?: number,
+  ) => pollAccountOperation('/api/accounts/pricing', target, onProgress, { targetCount }),
 
   previewSelection: (selection: AccountSelectionScope) =>
     apiClient.post<

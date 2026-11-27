@@ -154,6 +154,7 @@ class AccountService:
         self._oauth_refresh_flights_lock = Lock()
         self._oauth_refresh_flights: dict[_CredentialGeneration, Future[str]] = {}
         self._memory_active_account_ids: set[str] = set()
+        self._pricing_active_account_ids: set[str] = set()
         self._image_slot_condition = Condition(self._lock)
         self._account_snapshot_refresh_lock = Lock()
         self._index = 0
@@ -225,6 +226,7 @@ class AccountService:
             "last_remote_check_error",
             "last_refresh_error",
             "last_token_refresh_error",
+            "pricing_operation_error",
         ):
             value = account.get(key)
             if not isinstance(value, str):
@@ -726,6 +728,7 @@ class AccountService:
         *,
         expected_credential_generation: _CredentialGeneration | None = None,
         expected_memory_operation: tuple[str, str] | None = None,
+        expected_pricing_operation: tuple[str, str] | None = None,
         conflict_existing_tokens: set[str] | None = None,
     ) -> bool:
         last_conflict: StorageRevisionConflictError | None = None
@@ -780,6 +783,19 @@ class AccountService:
                         if (
                             remote_account is None
                             or str(remote_account.get("memory_operation_id") or "") != operation_id
+                        ):
+                            self._apply_account_view_locked(
+                                remote,
+                                persisted_accounts=remote,
+                                revision=snapshot.revision,
+                            )
+                            return False
+                    if expected_pricing_operation is not None:
+                        pricing_token, operation_id = expected_pricing_operation
+                        remote_account = remote.get(pricing_token)
+                        if (
+                            remote_account is None
+                            or str(remote_account.get("pricing_operation_id") or "") != operation_id
                         ):
                             self._apply_account_view_locked(
                                 remote,
@@ -1104,6 +1120,7 @@ class AccountService:
             "last_remote_check_error",
             "last_refresh_error",
             "last_token_refresh_error",
+            "pricing_operation_error",
         ):
             if normalized.get(key):
                 normalized[key] = sanitize_diagnostic_text(
@@ -5015,6 +5032,205 @@ class AccountService:
         except BaseException:
             if progress_id and finalize_progress:
                 self.finish_refresh_progress(progress_id, error="记忆操作已中断")
+            if executor:
+                executor.shutdown(wait=False, cancel_futures=True)
+            raise
+        else:
+            if executor:
+                executor.shutdown(wait=True, cancel_futures=True)
+        if progress_id and finalize_progress:
+            self.finish_refresh_progress(progress_id, result)
+        return result
+
+    def refresh_account_pricing(
+        self,
+        account_ids: list[str],
+        progress_id: str | None = None,
+        *,
+        finalize_progress: bool = True,
+    ) -> dict[str, Any]:
+        """Query regional Plus/Business monthly pricing and promotion eligibility."""
+        target_ids = list(dict.fromkeys(
+            str(value or "").strip().lower() for value in account_ids if str(value or "").strip()
+        ))
+        action = "refresh_pricing"
+        result: dict[str, Any] = {
+            "confirmed": 0,
+            "pending": 0,
+            "skipped": 0,
+            "updated_ids": [],
+            "removed_ids": [],
+            "errors": [],
+        }
+        if progress_id and self.get_refresh_progress(progress_id) is None:
+            self.init_refresh_progress(progress_id, len(target_ids))
+        if progress_id:
+            self.update_refresh_progress_stage(progress_id, "running", "正在查询套餐与优惠")
+
+        def operate(account_id: str) -> dict[str, Any]:
+            from services.account_view import pricing_snapshot_summary
+            from services.openai_backend_api import OpenAIBackendAPI, PricingSnapshotInvalidError
+
+            account = self.get_account_by_id(account_id)
+            token = str((account or {}).get("access_token") or "")
+            outcome: dict[str, Any] = {
+                "status": "failed",
+                "account": account,
+                "token": token,
+                "message": "账号不存在",
+                "updated": False,
+            }
+            if account is None:
+                return outcome
+            with self._lock:
+                if account_id in self._pricing_active_account_ids:
+                    outcome.update(status="skipped", message="该账号已有套餐报价查询正在执行")
+                    return outcome
+                self._pricing_active_account_ids.add(account_id)
+            operation_id = uuid4().hex
+            generation: _CredentialGeneration | None = None
+            try:
+                with account_processing_slot():
+                    deadline = time.monotonic() + 60.0
+                    with self._lock:
+                        current = self._accounts.get(token)
+                        if current is None or current.get("management_id") != account_id:
+                            outcome.update(status="skipped", message="账号或凭据已变更，请重新操作")
+                            return outcome
+                        generation = self._credential_generation(token, current)
+                        previous_operation = str(current.get("pricing_operation_id") or "")
+                        self._accounts[token] = {**current, "pricing_operation_id": operation_id}
+                        claimed = self._save_accounts(
+                            expected_credential_generation=generation,
+                            expected_pricing_operation=(token, previous_operation),
+                        )
+                    if not claimed:
+                        outcome.update(status="skipped", message="账号或套餐查询状态已变更，请重新操作")
+                        return outcome
+
+                    snapshot: dict[str, Any] | None = None
+                    checked_at = ""
+                    status = "verified"
+                    message = "套餐与优惠已更新"
+
+                    def remaining_timeout() -> float:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("查询套餐与优惠超时")
+                        return min(45.0, remaining)
+
+                    try:
+                        token = self.ensure_access_token(
+                            token,
+                            event=action,
+                            raise_on_error=True,
+                            expected_credentials=generation,
+                        )
+                        token, _, account = self._credential_snapshot(token)
+                        if (
+                            account is None
+                            or account.get("management_id") != account_id
+                            or account.get("pricing_operation_id") != operation_id
+                        ):
+                            raise RefreshCredentialsChangedError()
+                        generation = self._credential_generation(token, account)
+                        auth = self._decode_jwt_payload(token).get("https://api.openai.com/auth")
+                        auth = auth if isinstance(auth, dict) else {}
+                        upstream_id = str(account.get("account_id") or auth.get("chatgpt_account_id") or "").strip()
+                        with OpenAIBackendAPI(token, deadline_monotonic=deadline) as backend:
+                            snapshot = backend.get_account_pricing_snapshot(
+                                upstream_id,
+                                timeout_secs=remaining_timeout(),
+                            )
+                        checked_at = datetime.now(timezone.utc).isoformat()
+                        message = pricing_snapshot_summary(snapshot)
+                    except RefreshCredentialsChangedError:
+                        outcome.update(status="skipped", message="账号或凭据已变更，请重新操作")
+                        return outcome
+                    except PricingSnapshotInvalidError as exc:
+                        status = "failed"
+                        message = f"查询套餐与优惠失败：{str(exc) or '上游返回格式无效'}"
+                    except Exception as exc:
+                        status = "failed"
+                        detail = self._credential_error_text(exc, account, access_token=token)
+                        message = f"查询套餐与优惠失败：{detail}"
+
+                    with self._lock:
+                        current = self._accounts.get(token)
+                        if (
+                            current is None
+                            or self._credential_generation(token, current) != generation
+                            or current.get("management_id") != account_id
+                            or current.get("pricing_operation_id") != operation_id
+                        ):
+                            outcome.update(status="skipped", message="账号或套餐查询状态已变更，请重新操作")
+                            return outcome
+                        operation_at = datetime.now(timezone.utc).isoformat()
+                        next_item = {
+                            **current,
+                            "pricing_operation_status": status,
+                            "pricing_operation_error": "" if status == "verified" else message[:500],
+                            "pricing_operation_at": operation_at,
+                        }
+                        if snapshot is not None and status == "verified":
+                            next_item["pricing_snapshot"] = snapshot
+                            next_item["pricing_checked_at"] = checked_at
+                        self._accounts[token] = next_item
+                        saved = self._save_accounts(
+                            expected_credential_generation=generation,
+                            expected_pricing_operation=(token, operation_id),
+                        )
+                        persisted = self._accounts.get(token)
+                        if not saved or persisted is None or persisted.get("pricing_operation_id") != operation_id:
+                            outcome.update(status="skipped", message="账号或套餐查询状态已变更，请重新操作")
+                            return outcome
+                        outcome_status = "confirmed" if status == "verified" else status
+                        outcome.update(
+                            status=outcome_status,
+                            account=dict(persisted),
+                            token=token,
+                            message=message,
+                            updated=True,
+                        )
+                        return outcome
+            except Exception:
+                outcome.update(message="套餐查询结果未能保存，请刷新账号后重试")
+                return outcome
+            finally:
+                with self._lock:
+                    self._pricing_active_account_ids.discard(account_id)
+
+        executor = ThreadPoolExecutor(max_workers=account_processing_worker_count(len(target_ids))) if target_ids else None
+        try:
+            futures = {executor.submit(operate, account_id): account_id for account_id in target_ids} if executor else {}
+            for future in as_completed(futures):
+                account_id = futures[future]
+                outcome = future.result()
+                status = outcome["status"]
+                account = outcome["account"]
+                if status in {"confirmed", "pending", "skipped"}:
+                    result[status] += 1
+                else:
+                    result["errors"].append({
+                        "id": account_id,
+                        "account_id": account_id,
+                        "error": outcome["message"],
+                    })
+                if outcome["updated"]:
+                    result["updated_ids"].append(account_id)
+                if progress_id:
+                    self.update_refresh_progress(
+                        progress_id,
+                        outcome["token"],
+                        account,
+                        account_id=account_id,
+                        action=action,
+                        event_status={"confirmed": "success", "pending": "info"}.get(status, status),
+                        event_message=outcome["message"],
+                    )
+        except BaseException:
+            if progress_id and finalize_progress:
+                self.finish_refresh_progress(progress_id, error="套餐查询已中断")
             if executor:
                 executor.shutdown(wait=False, cancel_futures=True)
             raise

@@ -39,7 +39,13 @@ from services.account_operation_events import (
 from services.account_import_job import RemoteImportJobConflictError
 from services.account_test_service import account_test_service
 from services.account_service import account_service
-from services.account_view import account_detail, account_memory_state, account_row, account_status_category
+from services.account_view import (
+    account_detail,
+    account_memory_state,
+    account_pricing_state,
+    account_row,
+    account_status_category,
+)
 from services.config import config
 from services.cpa_service import cpa_config, cpa_import_service, list_remote_files
 from services.log_service import LoggedCall
@@ -74,6 +80,7 @@ class AccountSelectionScope(BaseModel):
     status: str = "all"
     group_id: str = "all"
     memory_state: Literal["all", "enabled", "disabled", "unknown"] = "all"
+    pricing_state: Literal["all", "promo", "standard", "unknown"] = "all"
 
 
 class AccountSelectionPreviewRequest(BaseModel):
@@ -978,12 +985,14 @@ def _account_matches_filters(
         status: str,
         group_id: str,
         memory_state: str = "all",
+        pricing_state: str = "all",
 ) -> bool:
     return (
         _account_matches_keyword(account, keyword)
         and _status_matches_filter(account, status)
         and _account_matches_group(account, group_id)
         and (memory_state == "all" or account_memory_state(account) == memory_state)
+        and (pricing_state == "all" or account_pricing_state(account) == pricing_state)
     )
 
 
@@ -994,6 +1003,7 @@ def _filtered_accounts(
         status: str,
         group_id: str,
         memory_state: str = "all",
+        pricing_state: str = "all",
 ) -> list[dict[str, Any]]:
     return [
         account
@@ -1004,6 +1014,7 @@ def _filtered_accounts(
             status=status,
             group_id=group_id,
             memory_state=memory_state,
+            pricing_state=pricing_state,
         )
     ]
 
@@ -1019,6 +1030,7 @@ def _account_selection_members(
             status=selection.status,
             group_id=selection.group_id,
             memory_state=selection.memory_state,
+            pricing_state=selection.pricing_state,
         )
 
     members: list[tuple[str, str]] = []
@@ -1104,6 +1116,7 @@ def _accounts_page(
         status: str,
         group_id: str,
         memory_state: str = "all",
+        pricing_state: str = "all",
 ) -> dict[str, Any]:
     items = account_service.list_accounts()
     filtered = _filtered_accounts(
@@ -1112,6 +1125,7 @@ def _accounts_page(
         status=status,
         group_id=group_id,
         memory_state=memory_state,
+        pricing_state=pricing_state,
     )
     safe_page = max(1, page)
     safe_page_size = max(1, min(page_size, 500))
@@ -1225,6 +1239,7 @@ def create_router() -> APIRouter:
             status: str = "all",
             group_id: str = "all",
             memory_state: Literal["all", "enabled", "disabled", "unknown"] = "all",
+            pricing_state: Literal["all", "promo", "standard", "unknown"] = "all",
             authorization: str | None = Header(default=None),
     ):
         require_admin(authorization)
@@ -1235,6 +1250,7 @@ def create_router() -> APIRouter:
             status=status,
             group_id=group_id,
             memory_state=memory_state,
+            pricing_state=pricing_state,
         )
 
     @router.post("/api/accounts/selection-preview")
@@ -1816,6 +1832,93 @@ def create_router() -> APIRouter:
                 account_service.finish_refresh_progress(progress_id, error="memory operation failed")
 
         _schedule_account_operation(_do_manage_account_memory())
+        return {
+            "progress_id": progress_id,
+            "target_ids": target_ids,
+            "errors": _account_not_found_errors(missing_ids),
+        }
+
+    @router.post("/api/accounts/pricing")
+    async def refresh_account_pricing(
+        body: AccountOperationRequest,
+        authorization: str | None = Header(default=None),
+    ):
+        """Query Plus/Business monthly pricing and promotion eligibility for selected accounts."""
+        require_admin(authorization)
+        targets, missing_ids = _account_selection_targets(
+            body.selection,
+            body.account_ids,
+            body.access_tokens,
+            default_all=False,
+        )
+        if not targets:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": "no valid accounts selected",
+                    "errors": _account_not_found_errors(missing_ids),
+                },
+            )
+
+        progress_id = str(uuid.uuid4())
+        (
+            _access_tokens,
+            target_ids,
+            id_by_token_hint,
+            sensitive_values,
+            proxy_values,
+        ) = _selected_refresh_context(targets)
+        action = "refresh_pricing"
+        _init_account_mutation_progress(
+            progress_id,
+            total=len(target_ids) + len(missing_ids),
+            missing_ids=missing_ids,
+            action=action,
+        )
+        account_service.update_refresh_progress_stage(
+            progress_id,
+            "queued",
+            "正在准备查询套餐与优惠",
+        )
+
+        async def _do_refresh_account_pricing() -> None:
+            try:
+                raw_result = await run_in_threadpool(
+                    account_service.refresh_account_pricing,
+                    target_ids,
+                    progress_id=progress_id,
+                    finalize_progress=False,
+                )
+                result = _account_mutation_payload(
+                    confirmed=max(0, int(raw_result.get("confirmed") or 0)),
+                    pending=max(0, int(raw_result.get("pending") or 0)),
+                    skipped=max(0, int(raw_result.get("skipped") or 0)),
+                    updated_ids=list(raw_result.get("updated_ids") or []),
+                    removed_ids=[],
+                    errors=[
+                        *_account_not_found_errors(missing_ids),
+                        *_sanitize_refresh_errors(
+                            raw_result.get("errors"),
+                            id_by_token_hint=id_by_token_hint,
+                            sensitive_values=sensitive_values,
+                            proxy_values=proxy_values,
+                        ),
+                    ],
+                    events=normalize_account_operation_events(
+                        raw_result.get("events"),
+                        sensitive_values=sensitive_values,
+                        proxy_values=proxy_values,
+                    ),
+                    include_items=False,
+                )
+                account_service.finish_refresh_progress(progress_id, result)
+            except asyncio.CancelledError:
+                account_service.finish_refresh_progress(progress_id, error="pricing check cancelled")
+                raise
+            except Exception:
+                account_service.finish_refresh_progress(progress_id, error="pricing check failed")
+
+        _schedule_account_operation(_do_refresh_account_pricing())
         return {
             "progress_id": progress_id,
             "target_ids": target_ids,

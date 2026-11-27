@@ -63,6 +63,12 @@
 更新最近成功时间。界面复用已有确认框、单个与批量菜单和操作进度，清空前明确提示不可恢复；
 清空记录放在记忆状态悬浮详情中，与开关状态分开展示。
 
+## 账号套餐报价与优惠
+
+账号列表与详情投影提供 `pricing_state`（`promo`、`standard`、`unknown`）、`pricing_label`、`pricing_tone`、`pricing_region_label`、`pricing_plus_label`、`pricing_plus_promo_state`、`pricing_plus_promo_label`、`pricing_plus_promo_tone`、`pricing_business_label`、`pricing_business_promo_state`、`pricing_business_promo_label`、`pricing_business_promo_tone`、`pricing_checked_at` 以及 `can_query_pricing`。未查询账号显示为“未查询”（`neutral`），命中促销资格显示 `success`，已查询无促销显示 `info`；前端直接渲染后端生成的币种、税费说明与促销资格文案，不在页面内维护汇率或资格判定规则。
+
+`pricing_operation_status`、`pricing_operation_label`、`pricing_operation_tone`、`pricing_operation_at` 与经过脱敏的 `pricing_operation_error` 记录最近一次查询结果；后续查询失败不会覆盖此前已确认的报价与促销快照。`GET /api/accounts`、选择预览、批量操作与筛选导出共享 `pricing_state`（`all | promo | standard | unknown`）过滤条件；`POST /api/accounts/pricing` 复用现有目标范围解析与进度轮询契约，单个与批量查询共用同一入口。
+
 ## 调用和图片结果
 
 `CallOutcome` 的当前值为 `success`、`failed`、`rate_limited`、`text_review`、`partial_success` 和 `unknown`。日志、实时监控和概览读取同一套后端结果投影；它们可以显示不同粒度，但不能各自重新分类。

@@ -13,8 +13,15 @@ import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
 import type { useAccountBulkProgressRuntime } from './accountBulkProgressRuntime'
 
-export type AccountBulkAction = 'sync' | 'refresh-access-token' | 'enable' | 'disable' | 'delete' | AccountMemoryAction
-type AccountRemoteAction = Extract<AccountBulkAction, 'sync' | 'refresh-access-token' | AccountMemoryAction>
+export type AccountBulkAction =
+  | 'sync'
+  | 'refresh-access-token'
+  | 'refresh_pricing'
+  | 'enable'
+  | 'disable'
+  | 'delete'
+  | AccountMemoryAction
+type AccountRemoteAction = Extract<AccountBulkAction, 'sync' | 'refresh-access-token' | 'refresh_pricing' | AccountMemoryAction>
 type AccountMutationAction = Exclude<AccountBulkAction, AccountRemoteAction>
 
 type AccountSelectionAdapter = {
@@ -63,6 +70,7 @@ function remoteActionMeta(action: AccountRemoteAction) {
   return {
     sync: { title: '批量同步账号与额度', singleTitle: '同步账号与额度', verb: '同步账号与额度', kind: 'sync' as const },
     'refresh-access-token': { title: '批量刷新 AT', singleTitle: '刷新 AT', verb: '刷新 AT', kind: 'credentials' as const },
+    refresh_pricing: { title: '批量查询套餐与优惠', singleTitle: '查询套餐与优惠', verb: '查询套餐与优惠', kind: 'pricing' as const },
     enable_memory: { title: '批量开启记忆', singleTitle: '开启记忆', verb: '开启记忆', kind: 'memory' as const },
     disable_memory: { title: '批量关闭记忆', singleTitle: '关闭记忆', verb: '关闭记忆', kind: 'memory' as const },
     refresh_memory: { title: '批量刷新记忆状态', singleTitle: '刷新记忆状态', verb: '刷新记忆状态', kind: 'memory' as const },
@@ -102,12 +110,14 @@ export function useAccountBulkActionsRuntime(options: AccountBulkActionsRuntimeO
         ? accountsApi.syncAccountsWithProgress
         : action === 'refresh-access-token'
           ? accountsApi.refreshAccessTokensWithProgress
-          : (requestTarget, onProgress, count) => accountsApi.memoryWithProgress(
-            requestTarget,
-            { enable_memory: 'enable', disable_memory: 'disable', refresh_memory: 'refresh', clear_memory: 'clear' }[action] as 'enable' | 'disable' | 'refresh' | 'clear',
-            onProgress,
-            count,
-          )
+          : action === 'refresh_pricing'
+            ? accountsApi.pricingWithProgress
+            : (requestTarget, onProgress, count) => accountsApi.memoryWithProgress(
+              requestTarget,
+              { enable_memory: 'enable', disable_memory: 'disable', refresh_memory: 'refresh', clear_memory: 'clear' }[action] as 'enable' | 'disable' | 'refresh' | 'clear',
+              onProgress,
+              count,
+            )
       const result = await request(target, (progress) => {
         options.bulkProgress.update({
           ...progress,
@@ -162,7 +172,7 @@ export function useAccountBulkActionsRuntime(options: AccountBulkActionsRuntimeO
       return
     }
 
-    if (action === 'sync' || action === 'refresh-access-token' || action === 'enable_memory' || action === 'disable_memory' || action === 'refresh_memory' || action === 'clear_memory') {
+    if (action === 'sync' || action === 'refresh-access-token' || action === 'refresh_pricing' || action === 'enable_memory' || action === 'disable_memory' || action === 'refresh_memory' || action === 'clear_memory') {
       await runRemoteActionWithProgress(action, target, targetCount, useSelectionScope)
       return
     }

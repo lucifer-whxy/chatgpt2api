@@ -74,6 +74,25 @@ metadata writes. It does not serialize upstream calls across processes.
 See [critical-flows.md](critical-flows.md#upstream-account-memory-maintenance)
 for verification and protocol evidence.
 
+### Upstream Account pricing and promotion inspection
+
+`POST /api/accounts/pricing` starts an administrator-only read-only pricing and
+promotion check across the fixed account scope resolved at admission. Listing,
+pagination, selection preview, batch operations, and filtered export share the
+`pricing_state` filter (`all | promo | standard | unknown`).
+
+`AccountService.refresh_account_pricing` owns shared processing capacity,
+credential renewal, per-account mutual exclusion, CAS write protection, and
+stored snapshots in the Account Repository. `OpenAIBackendAPI.get_account_pricing_snapshot`
+owns the upstream read-only protocol (`/backend-api/me`,
+`/backend-api/accounts/check/v4-2023-04-27`,
+`/backend-api/checkout_pricing_config/configs/{country}` with `/backend-anon/`
+and `US` rollout-gate fallbacks, and `/backend-api/promo_campaign/check_coupon`
+for `team-1-month-free` and `plus-1-month-free`). `account_view` projects
+ready-to-render regional currency labels, Plus and Business monthly quotes,
+promotional eligibility states, and sanitized error diagnostics without
+overwriting previously confirmed snapshots on subsequent query failures.
+
 ## Domain and persistence ownership
 
 | Domain | Owning Module | Stable Interface/output | Persistence |

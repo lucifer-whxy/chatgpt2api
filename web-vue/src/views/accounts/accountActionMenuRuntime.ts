@@ -50,6 +50,7 @@ const BIND_ACCOUNT_GROUP_ACTION_PREFIX = 'bind_group:'
 const accountBulkActions = new Set<AccountBulkAction>([
   'sync',
   'refresh-access-token',
+  'refresh_pricing',
   'enable_memory',
   'disable_memory',
   'refresh_memory',
@@ -148,6 +149,7 @@ export function useAccountActionMenuRuntime(options: AccountActionMenuRuntimeOpt
     [
       { key: 'refresh-access-token', label: '批量刷新 AT', disabled: options.selectedCount.value === 0 },
       { key: 'sync', label: '批量同步账号与额度', disabled: options.selectedCount.value === 0 },
+      { key: 'refresh_pricing', label: '批量查询套餐与优惠', disabled: options.selectedCount.value === 0 },
     ],
     [
       { key: 'enable_memory', label: '批量开启记忆', disabled: options.selectedCount.value === 0 },

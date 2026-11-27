@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import math
+import re
 from typing import Any, Literal
 
 from services.account_credentials import project_upstream_credential_availability
@@ -287,6 +289,242 @@ def _memory(account: dict[str, Any], credential_lifecycle: dict[str, Any]) -> di
     }
 
 
+def _finite_amount(value: object) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(numeric) or numeric < 0:
+        return None
+    return numeric
+
+
+def _valid_pricing_snapshot(raw: object) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    country = _text(raw.get("country")).upper()
+    currency = _text(raw.get("currency")).upper()
+    if not re.fullmatch(r"[A-Z]{2}", country) or not re.fullmatch(r"[A-Z]{3}", currency):
+        return None
+    plus_amount = _finite_amount(raw.get("plus_monthly_amount"))
+    business_amount = _finite_amount(raw.get("business_monthly_amount"))
+    if plus_amount is None or business_amount is None:
+        return None
+    plus_promo_state = _text(raw.get("plus_promo_state")).lower()
+    business_promo_state = _text(raw.get("business_promo_state")).lower()
+    if plus_promo_state not in {"eligible", "ineligible", "redeemed"}:
+        return None
+    if business_promo_state not in {"eligible", "ineligible", "redeemed"}:
+        return None
+    try:
+        exponent = max(0, min(4, int(raw.get("minor_unit_exponent", 2))))
+    except (TypeError, ValueError):
+        exponent = 2
+    return {
+        "country": country,
+        "currency": currency,
+        "symbol": _text(raw.get("symbol"))[:8] or "$",
+        "minor_unit_exponent": exponent,
+        "plus_monthly_amount": plus_amount,
+        "plus_monthly_tax": _text(raw.get("plus_monthly_tax")).lower(),
+        "plus_promo_state": plus_promo_state,
+        "plus_promo_kind": _text(raw.get("plus_promo_kind")).lower(),
+        "plus_promo_amount": _finite_amount(raw.get("plus_promo_amount")),
+        "business_monthly_amount": business_amount,
+        "business_monthly_tax": _text(raw.get("business_monthly_tax")).lower(),
+        "business_premium_monthly_amount": _finite_amount(raw.get("business_premium_monthly_amount")),
+        "business_promo_state": business_promo_state,
+    }
+
+
+def account_pricing_state(account: dict[str, Any]) -> Literal["promo", "standard", "unknown"]:
+    """Project pricing filter state from the confirmed pricing snapshot."""
+    snapshot = _valid_pricing_snapshot(account.get("pricing_snapshot"))
+    if snapshot is None:
+        return "unknown"
+    if snapshot["plus_promo_state"] == "eligible" or snapshot["business_promo_state"] == "eligible":
+        return "promo"
+    return "standard"
+
+
+def _format_money(amount: float, currency: str, symbol: str, exponent: int) -> str:
+    if exponent == 0 or abs(amount - round(amount)) < 1e-6:
+        number = f"{int(round(amount)):,}"
+    else:
+        number = f"{amount:,.{exponent}f}"
+        if exponent > 2:
+            number = number.rstrip("0").rstrip(".")
+    if currency == "JPY":
+        return f"JP¥{number}"
+    if currency == "USD":
+        return f"${number}"
+    if symbol and symbol != "$":
+        return f"{symbol}{number}"
+    return f"{currency} {number}"
+
+
+def _tax_note(tax: str) -> str:
+    if tax == "inclusive":
+        return "（含税）"
+    if tax == "exclusive":
+        return "（不含税）"
+    return ""
+
+
+def _pricing_summary_badge(snapshot: dict[str, Any]) -> tuple[str, PresentationTone]:
+    country = snapshot["country"]
+    plus_eligible = snapshot["plus_promo_state"] == "eligible"
+    business_eligible = snapshot["business_promo_state"] == "eligible"
+    if plus_eligible and business_eligible:
+        return f"{country} · 双重优惠", "success"
+    if business_eligible:
+        return f"{country} · Business 首月免费", "success"
+    if plus_eligible:
+        return f"{country} · Plus 优惠", "success"
+    return f"{country} · 标准价", "info"
+
+
+def pricing_snapshot_summary(raw: object) -> str:
+    """Format a concise event summary from a newly queried pricing snapshot."""
+    snapshot = _valid_pricing_snapshot(raw)
+    if snapshot is None:
+        return "套餐与优惠已更新"
+    label, _ = _pricing_summary_badge(snapshot)
+    plus_str = _format_money(
+        snapshot["plus_monthly_amount"],
+        snapshot["currency"],
+        snapshot["symbol"],
+        snapshot["minor_unit_exponent"],
+    )
+    biz_str = _format_money(
+        snapshot["business_monthly_amount"],
+        snapshot["currency"],
+        snapshot["symbol"],
+        snapshot["minor_unit_exponent"],
+    )
+    return f"套餐与优惠已更新 · {label}（Plus {plus_str}/月 · Business {biz_str}/席/月）"
+
+
+def _pricing(account: dict[str, Any], credential_lifecycle: dict[str, Any]) -> dict[str, Any]:
+    snapshot = _valid_pricing_snapshot(account.get("pricing_snapshot"))
+    operation = _text(account.get("pricing_operation_status"))
+    if operation not in {"verified", "failed"}:
+        operation = ""
+    operation_label, operation_tone = {
+        "verified": ("", "success"),
+        "failed": ("查询失败", "error"),
+    }.get(operation, ("", "neutral"))
+    can_query_pricing = credential_lifecycle["credential_availability"] != "unavailable"
+
+    if snapshot is None:
+        return {
+            "pricing_state": "unknown",
+            "pricing_label": "未查询",
+            "pricing_tone": "neutral",
+            "pricing_region_label": "未查询",
+            "pricing_plus_label": "未查询",
+            "pricing_plus_promo_state": "unknown",
+            "pricing_plus_promo_label": "未查询",
+            "pricing_plus_promo_tone": "neutral",
+            "pricing_business_label": "未查询",
+            "pricing_business_promo_state": "unknown",
+            "pricing_business_promo_label": "未查询",
+            "pricing_business_promo_tone": "neutral",
+            "pricing_checked_at": _timestamp_seconds(account.get("pricing_checked_at")),
+            "pricing_operation_status": operation,
+            "pricing_operation_label": operation_label,
+            "pricing_operation_tone": operation_tone,
+            "pricing_operation_error": _diagnostic(account.get("pricing_operation_error"), account),
+            "pricing_operation_at": _timestamp_seconds(account.get("pricing_operation_at")),
+            "can_query_pricing": can_query_pricing,
+        }
+
+    country = snapshot["country"]
+    currency = snapshot["currency"]
+    symbol = snapshot["symbol"]
+    exponent = snapshot["minor_unit_exponent"]
+    state = account_pricing_state(account)
+    label, tone = _pricing_summary_badge(snapshot)
+
+    base_plus = (
+        f"{_format_money(snapshot['plus_monthly_amount'], currency, symbol, exponent)}/月"
+        f"{_tax_note(snapshot['plus_monthly_tax'])}"
+    )
+    plus_promo_state = snapshot["plus_promo_state"]
+    plus_promo_kind = snapshot["plus_promo_kind"]
+    plus_promo_amount = snapshot["plus_promo_amount"]
+    if plus_promo_state == "eligible":
+        if plus_promo_kind == "free_1m":
+            plus_label = f"首月免费（原价 {base_plus}）"
+            plus_promo_label = "符合首月免费"
+        elif plus_promo_kind in {"intro_3m", "intro_12m"} and plus_promo_amount is not None:
+            months = "3" if plus_promo_kind == "intro_3m" else "12"
+            offer_money = _format_money(plus_promo_amount, currency, symbol, exponent)
+            plus_label = f"{offer_money}/月（前 {months} 个月，原价 {base_plus}）"
+            plus_promo_label = f"符合 {months} 个月优惠"
+        else:
+            plus_label = base_plus
+            plus_promo_label = "符合优惠"
+        plus_promo_tone: PresentationTone = "success"
+    elif plus_promo_state == "redeemed":
+        plus_label = base_plus
+        plus_promo_label = "已兑换过优惠"
+        plus_promo_tone = "neutral"
+    else:
+        plus_label = base_plus
+        plus_promo_label = "无优惠"
+        plus_promo_tone = "neutral"
+
+    base_business = (
+        f"{_format_money(snapshot['business_monthly_amount'], currency, symbol, exponent)}/席/月"
+        f"{_tax_note(snapshot['business_monthly_tax'])}"
+    )
+    premium_amount = snapshot["business_premium_monthly_amount"]
+    premium_suffix = (
+        f" · 高阶 {_format_money(premium_amount, currency, symbol, exponent)}/席/月"
+        if premium_amount is not None
+        else ""
+    )
+    business_promo_state = snapshot["business_promo_state"]
+    if business_promo_state == "eligible":
+        zero_money = _format_money(0.0, currency, symbol, exponent)
+        business_label = f"首月 {zero_money}/席（原价 {base_business}）{premium_suffix}"
+        business_promo_label = "符合首月免费 (team-1-month-free)"
+        business_promo_tone: PresentationTone = "success"
+    elif business_promo_state == "redeemed":
+        business_label = f"{base_business}{premium_suffix}"
+        business_promo_label = "已兑换 (team-1-month-free)"
+        business_promo_tone = "warning"
+    else:
+        business_label = f"{base_business}{premium_suffix}"
+        business_promo_label = "不符合 (team-1-month-free)"
+        business_promo_tone = "neutral"
+
+    return {
+        "pricing_state": state,
+        "pricing_label": label,
+        "pricing_tone": tone,
+        "pricing_region_label": f"{country} · {currency}",
+        "pricing_plus_label": plus_label,
+        "pricing_plus_promo_state": plus_promo_state,
+        "pricing_plus_promo_label": plus_promo_label,
+        "pricing_plus_promo_tone": plus_promo_tone,
+        "pricing_business_label": business_label,
+        "pricing_business_promo_state": business_promo_state,
+        "pricing_business_promo_label": business_promo_label,
+        "pricing_business_promo_tone": business_promo_tone,
+        "pricing_checked_at": _timestamp_seconds(account.get("pricing_checked_at")),
+        "pricing_operation_status": operation,
+        "pricing_operation_label": operation_label,
+        "pricing_operation_tone": operation_tone,
+        "pricing_operation_error": _diagnostic(account.get("pricing_operation_error"), account),
+        "pricing_operation_at": _timestamp_seconds(account.get("pricing_operation_at")),
+        "can_query_pricing": can_query_pricing,
+    }
+
+
 def _proxy(account: dict[str, Any]) -> tuple[str, str, str, str]:
     projection = project_proxy_assignment(
         account.get("proxy"),
@@ -362,6 +600,7 @@ def account_row(
         "available": bool(available),
         **credential_lifecycle,
         **_memory(account, credential_lifecycle),
+        **_pricing(account, credential_lifecycle),
         "quota_remaining": quota_remaining,
         "quota_unknown": quota_unknown,
         "quota_unlimited": bool(unlimited_quota),

@@ -1,5 +1,6 @@
 import base64
 import json
+import math
 import mimetypes
 import os
 import random
@@ -61,6 +62,10 @@ class ChatRequirements:
 
 class MemoryStateInvalidError(ValueError):
     """The upstream m3m field exists but does not contain a boolean state."""
+
+
+class PricingSnapshotInvalidError(ValueError):
+    """The upstream pricing or promotion payload does not match the expected schema."""
 
 
 DEFAULT_CLIENT_VERSION = "prod-a194cd50d4416d3c0b47c740f206b12ce60f5887"
@@ -640,6 +645,286 @@ class OpenAIBackendAPI:
         if isinstance(entries, list) and valid_tokens and tokens == 0:
             return True
         return None
+
+    @staticmethod
+    def _parse_non_negative_amount(value: Any) -> float | None:
+        if isinstance(value, bool) or value is None:
+            return None
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(numeric) or numeric < 0:
+            return None
+        return round(numeric, 4)
+
+    @staticmethod
+    def _parse_coupon_state(payload: dict[str, Any] | None) -> str:
+        if payload is None:
+            return "ineligible"
+        state = str(payload.get("state") or "").strip().lower()
+        redemption = payload.get("redemption")
+        redeemed_at = (
+            str(redemption.get("redeemed_at") or "").strip()
+            if isinstance(redemption, dict)
+            else ""
+        )
+        if state == "eligible":
+            return "eligible"
+        if redeemed_at or state in {"redeemed", "already_redeemed"}:
+            return "redeemed"
+        if state in {"not_eligible", "ineligible", "expired", "invalid", "unavailable"}:
+            return "ineligible"
+        raise PricingSnapshotInvalidError("上游促销资格状态无效")
+
+    def _request_pricing_json(
+        self,
+        path: str,
+        account_id: str = "",
+        *,
+        timeout_secs: float = 15.0,
+        allow_not_found: bool = False,
+        include_auth: bool = True,
+    ) -> tuple[dict[str, Any] | None, dict[str, str]]:
+        """Execute a bounded read-only GET for pricing or promotion metadata."""
+        account_id = str(account_id or "").strip()
+        extra = {
+            "Accept": "application/json",
+            "Referer": "https://chatgpt.com/",
+            "Oai-Ep-Cache-Bypass": "true",
+        }
+        if include_auth and account_id:
+            extra["ChatGPT-Account-ID"] = account_id
+        if include_auth:
+            headers = self._headers(path, extra)
+        else:
+            headers = dict(self.session.headers)
+            headers.pop("Authorization", None)
+            headers.update(extra)
+        response = self.session.request(
+            "GET",
+            self.base_url + path,
+            headers=headers,
+            timeout=timeout_secs,
+            allow_redirects=False,
+            stream=True,
+        )
+        try:
+            raw_headers = {
+                str(k).lower(): str(v)
+                for k, v in (getattr(response, "headers", None) or {}).items()
+            }
+            status_code = int(response.status_code)
+            if include_auth and status_code == 401:
+                raise InvalidAccessTokenError("套餐与优惠接口认证失败 (HTTP 401)")
+            if allow_not_found and status_code in {400, 403, 404}:
+                return None, raw_headers
+            if not 200 <= status_code < 300:
+                raise UpstreamHTTPError(path, status_code, "pricing request failed")
+            chunks = bytearray()
+            for chunk in response.iter_content(chunk_size=64 * 1024):
+                chunks.extend(chunk)
+                if len(chunks) > 1024 * 1024:
+                    raise PricingSnapshotInvalidError("上游套餐报价响应过大")
+            try:
+                payload = json.loads(chunks)
+            except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+                raise PricingSnapshotInvalidError("上游套餐报价响应无效") from exc
+            if not isinstance(payload, dict):
+                raise PricingSnapshotInvalidError("上游套餐报价响应无效")
+            return payload, raw_headers
+        finally:
+            try:
+                response.close()
+            except Exception:
+                pass
+
+    def get_account_pricing_snapshot(
+        self,
+        account_id: str = "",
+        *,
+        timeout_secs: float = 45.0,
+    ) -> dict[str, Any]:
+        """Read regional Plus/Business monthly pricing and promotion eligibility."""
+        if not self.access_token:
+            raise RuntimeError("access_token is required")
+        deadline = time.monotonic() + max(2.0, float(timeout_secs))
+
+        def step_timeout() -> float:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("查询套餐与优惠超时")
+            return min(15.0, remaining)
+
+        me_payload, me_headers = self._request_pricing_json(
+            "/backend-api/me",
+            account_id,
+            timeout_secs=step_timeout(),
+        )
+        raw_country = str(
+            (me_payload or {}).get("country")
+            or me_headers.get("cf-ipcountry")
+            or "US"
+        ).strip().upper()
+        country = raw_country if re.fullmatch(r"[A-Z]{2}", raw_country) else "US"
+
+        check_payload, _ = self._request_pricing_json(
+            "/backend-api/accounts/check/v4-2023-04-27?timezone_offset_min=-480",
+            account_id,
+            timeout_secs=step_timeout(),
+            allow_not_found=True,
+        )
+        accounts_map = (check_payload or {}).get("accounts")
+        accounts_map = accounts_map if isinstance(accounts_map, dict) else {}
+        resolved_account_id = str(account_id or "").strip()
+        acct_entry = (
+            (accounts_map.get(resolved_account_id) if resolved_account_id else None)
+            or accounts_map.get("default")
+            or {}
+        )
+        acct_entry = acct_entry if isinstance(acct_entry, dict) else {}
+        acct_meta = acct_entry.get("account")
+        if not resolved_account_id and isinstance(acct_meta, dict):
+            resolved_account_id = str(acct_meta.get("account_id") or "").strip()
+        raw_features = acct_entry.get("features")
+        has_features_list = isinstance(raw_features, list)
+        features = (
+            {str(item).strip().lower() for item in raw_features if str(item or "").strip()}
+            if has_features_list
+            else set()
+        )
+
+        def fetch_currency_config(target_country: str) -> dict[str, Any]:
+            auth_cfg, _ = self._request_pricing_json(
+                f"/backend-api/checkout_pricing_config/configs/{target_country}",
+                resolved_account_id,
+                timeout_secs=step_timeout(),
+                allow_not_found=True,
+            )
+            cfg_payload = auth_cfg
+            if cfg_payload is None:
+                cfg_payload, _ = self._request_pricing_json(
+                    f"/backend-anon/checkout_pricing_config/configs/{target_country}",
+                    timeout_secs=step_timeout(),
+                    include_auth=False,
+                )
+            currency_cfg = (cfg_payload or {}).get("currency_config")
+            if not isinstance(currency_cfg, dict):
+                raise PricingSnapshotInvalidError("上游地区定价配置格式无效")
+            return currency_cfg
+
+        currency_cfg = fetch_currency_config(country)
+        rollout_gate = str(currency_cfg.get("pricing_rollout_gate") or "").strip().lower()
+        if rollout_gate and country != "US" and has_features_list and features and rollout_gate not in features:
+            currency_cfg = fetch_currency_config("US")
+
+        currency_code = str(currency_cfg.get("symbol_code") or "USD").strip().upper()
+        if not re.fullmatch(r"[A-Z]{3}", currency_code):
+            currency_code = "USD"
+        currency_symbol = str(currency_cfg.get("symbol") or "$").strip()[:8] or "$"
+        raw_exponent = currency_cfg.get("minor_unit_exponent", 2)
+        try:
+            minor_unit_exponent = max(0, min(4, int(raw_exponent)))
+        except (TypeError, ValueError):
+            minor_unit_exponent = 2
+
+        plus_node = currency_cfg.get("plus")
+        plus_month = (plus_node.get("month") if isinstance(plus_node, dict) else None) or {}
+        plus_month = plus_month if isinstance(plus_month, dict) else {}
+        plus_monthly_amount = self._parse_non_negative_amount(plus_month.get("amount"))
+        plus_tax_raw = str(plus_month.get("tax") or "").strip().lower()
+        plus_monthly_tax = plus_tax_raw if plus_tax_raw in {"inclusive", "exclusive"} else ""
+
+        business_node = currency_cfg.get("business")
+        business_month = (business_node.get("month") if isinstance(business_node, dict) else None) or {}
+        business_month = business_month if isinstance(business_month, dict) else {}
+        business_monthly_amount = self._parse_non_negative_amount(business_month.get("amount"))
+        business_tax_raw = str(business_month.get("tax") or "").strip().lower()
+        business_monthly_tax = business_tax_raw if business_tax_raw in {"inclusive", "exclusive"} else ""
+
+        business_prolite_node = currency_cfg.get("business_prolite")
+        business_prolite_month = (
+            business_prolite_node.get("month")
+            if isinstance(business_prolite_node, dict)
+            else None
+        ) or {}
+        business_premium_monthly_amount = (
+            self._parse_non_negative_amount(business_prolite_month.get("amount"))
+            if isinstance(business_prolite_month, dict)
+            else None
+        )
+
+        if plus_monthly_amount is None or business_monthly_amount is None:
+            raise PricingSnapshotInvalidError("上游 Plus 或 Business 月付价格缺失")
+
+        team_coupon_payload, _ = self._request_pricing_json(
+            "/backend-api/promo_campaign/check_coupon?coupon=team-1-month-free&is_coupon_from_query_param=false",
+            resolved_account_id,
+            timeout_secs=step_timeout(),
+            allow_not_found=True,
+        )
+        business_promo_state = self._parse_coupon_state(team_coupon_payload)
+
+        plus_coupon_payload, _ = self._request_pricing_json(
+            "/backend-api/promo_campaign/check_coupon?coupon=plus-1-month-free&is_coupon_from_query_param=false",
+            resolved_account_id,
+            timeout_secs=step_timeout(),
+            allow_not_found=True,
+        )
+        plus_coupon_state = (
+            self._parse_coupon_state(plus_coupon_payload)
+            if plus_coupon_payload is not None
+            else "ineligible"
+        )
+        promos_cfg = currency_cfg.get("promos")
+        promos_cfg = promos_cfg if isinstance(promos_cfg, dict) else {}
+        plus_promo_state = "ineligible"
+        plus_promo_kind = ""
+        plus_promo_amount: float | None = None
+
+        if plus_coupon_state == "eligible":
+            plus_promo_state = "eligible"
+            plus_promo_kind = "free_1m"
+            plus_promo_amount = 0.0
+        else:
+            intro_3m = promos_cfg.get("plus_intro_offer_3m")
+            intro_12m = promos_cfg.get("plus_intro_offer_12m")
+            has_intro_3m_gate = bool(
+                features.intersection({"plus_intro_offer_3m", "is_plus_intro_offer_enabled", "plus_intro_offer"})
+            )
+            has_intro_12m_gate = "plus_intro_offer_12m" in features
+            if has_intro_3m_gate and isinstance(intro_3m, dict) and intro_3m.get("enabled") is True:
+                offer_amount = self._parse_non_negative_amount(intro_3m.get("amount"))
+                if offer_amount is not None:
+                    plus_promo_state = "eligible"
+                    plus_promo_kind = "intro_3m"
+                    plus_promo_amount = offer_amount
+            elif has_intro_12m_gate and isinstance(intro_12m, dict) and intro_12m.get("enabled") is True:
+                offer_amount = self._parse_non_negative_amount(intro_12m.get("amount"))
+                if offer_amount is not None:
+                    plus_promo_state = "eligible"
+                    plus_promo_kind = "intro_12m"
+                    plus_promo_amount = offer_amount
+            elif plus_coupon_state == "redeemed":
+                plus_promo_state = "redeemed"
+                plus_promo_kind = "free_1m"
+
+        return {
+            "country": country,
+            "currency": currency_code,
+            "symbol": currency_symbol,
+            "minor_unit_exponent": minor_unit_exponent,
+            "plus_monthly_amount": plus_monthly_amount,
+            "plus_monthly_tax": plus_monthly_tax,
+            "plus_promo_state": plus_promo_state,
+            "plus_promo_kind": plus_promo_kind,
+            "plus_promo_amount": plus_promo_amount,
+            "business_monthly_amount": business_monthly_amount,
+            "business_monthly_tax": business_monthly_tax,
+            "business_premium_monthly_amount": business_premium_monthly_amount,
+            "business_promo_coupon": "team-1-month-free",
+            "business_promo_state": business_promo_state,
+        }
 
     def _get_conversation_init(self) -> Dict[str, Any]:
         path = "/backend-api/conversation/init"

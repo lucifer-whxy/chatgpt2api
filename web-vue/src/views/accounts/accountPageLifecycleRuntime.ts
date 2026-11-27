@@ -21,6 +21,7 @@ type AccountPageLifecycleRuntimeOptions = {
   statusFilter: Ref<string>
   groupFilter: Ref<string>
   memoryFilter: Ref<string>
+  pricingFilter: Ref<string>
   pageSizeDefault: number
   pageSizeOptions: readonly number[]
   reloadTimerKey: string
@@ -82,7 +83,7 @@ export function useAccountPageLifecycleRuntime(options: AccountPageLifecycleRunt
   }
 
   watch(
-    [options.keyword, options.statusFilter, options.groupFilter, options.memoryFilter],
+    [options.keyword, options.statusFilter, options.groupFilter, options.memoryFilter, options.pricingFilter],
     () => {
       options.clearSelection()
       if (options.currentPage.value !== 1) {

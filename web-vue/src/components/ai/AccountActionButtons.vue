@@ -49,6 +49,7 @@ const emit = defineEmits<{
   (e: 'toggle-enabled'): void
   (e: 'sync-account'): void
   (e: 'refresh-access-token'): void
+  (e: 'pricing-check'): void
   (e: 'memory-action', action: AccountMemoryAction): void
   (e: 'remove'): void
 }>()
@@ -78,6 +79,11 @@ const menuItems = computed<ActionMenuItem[]>(() => actionMenuGroups(
       key: 'sync-account',
       label: props.syncing ? '同步中...' : '同步账号与额度',
       disabled: props.busy,
+    },
+    {
+      key: 'pricing-check',
+      label: '查询套餐与优惠',
+      disabled: props.busy || !props.item.can_query_pricing,
     },
   ],
   (props.item.memory_actions || []).map((action) => ({
@@ -110,6 +116,7 @@ function handleSelect(key: string) {
   if (key === 'toggle-enabled') emit('toggle-enabled')
   if (key === 'sync-account') emit('sync-account')
   if (key === 'refresh-access-token') emit('refresh-access-token')
+  if (key === 'pricing-check') emit('pricing-check')
   if (key === 'remove') emit('remove')
 }
 </script>

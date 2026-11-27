@@ -3,6 +3,7 @@ import { computed, ref, type ComputedRef, type Ref } from 'vue'
 import type {
   Account,
   AccountMemoryFilter,
+  AccountPricingFilter,
   AccountSelectionPreview,
   AccountSelectionScope,
   AccountStatusCategory,
@@ -17,15 +18,22 @@ type AccountSelectionRuntimeOptions = {
   status: Ref<'all' | AccountStatusCategory>
   groupId: Ref<string>
   memoryState: Ref<AccountMemoryFilter>
+  pricingState: Ref<AccountPricingFilter>
 }
 
-type FilterSnapshot = Pick<AccountSelectionScope, 'keyword' | 'status' | 'group_id' | 'memory_state'>
+type FilterSnapshot = Pick<AccountSelectionScope, 'keyword' | 'status' | 'group_id' | 'memory_state' | 'pricing_state'>
 
 export function useAccountSelectionRuntime(options: AccountSelectionRuntimeOptions) {
   const selectionMode = ref<'explicit' | 'filter' | 'all'>('explicit')
   const selectedIds = ref<string[]>([])
   const excludedIds = ref<string[]>([])
-  const filterSnapshot = ref<FilterSnapshot>({ keyword: '', status: 'all', group_id: 'all', memory_state: 'all' })
+  const filterSnapshot = ref<FilterSnapshot>({
+    keyword: '',
+    status: 'all',
+    group_id: 'all',
+    memory_state: 'all',
+    pricing_state: 'all',
+  })
   const selectionRevision = ref(0)
   const authoritativeSelectedCount = ref<number | null>(null)
 
@@ -73,6 +81,7 @@ export function useAccountSelectionRuntime(options: AccountSelectionRuntimeOptio
       && filterSnapshot.value.status === options.status.value
       && filterSnapshot.value.group_id === options.groupId.value
       && filterSnapshot.value.memory_state === options.memoryState.value
+      && filterSnapshot.value.pricing_state === options.pricingState.value
   })
 
   function pruneToCurrentAccounts() {
@@ -133,6 +142,7 @@ export function useAccountSelectionRuntime(options: AccountSelectionRuntimeOptio
       status: options.status.value,
       group_id: options.groupId.value,
       memory_state: options.memoryState.value,
+      pricing_state: options.pricingState.value,
     }
     authoritativeSelectedCount.value = options.total.value
     selectionRevision.value += 1

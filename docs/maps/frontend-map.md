@@ -38,6 +38,13 @@ HoverCard, without an extra badge or table column. They describe historical
 operations, not a permanently empty account. List rendering does not fetch
 upstream settings or memory contents.
 
+Accounts similarly renders backend-projected Plus and Business monthly pricing
+and promotion snapshots through `AccountPricingStatus.vue`, supports the
+`pricingFilter` (`all | promo | standard | unknown`) across scoped selection and
+pagination, and exposes single and batch `查询套餐与优惠` commands through the
+existing confirmation dialog and `AccountOperationDrawer`. List rendering never
+queries upstream pricing automatically.
+
 ## Data path
 
 ```mermaid
