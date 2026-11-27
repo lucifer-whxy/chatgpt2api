@@ -84,11 +84,12 @@ pagination, selection preview, batch operations, and filtered export share the
 `AccountService.refresh_account_pricing` owns shared processing capacity,
 credential renewal, per-account mutual exclusion, CAS write protection, and
 stored snapshots in the Account Repository. `OpenAIBackendAPI.get_account_pricing_snapshot`
-owns the upstream read-only protocol (`/backend-api/me`,
+owns the upstream read-only protocol (`/cdn-cgi/trace` and `/backend-api/me`,
 `/backend-api/accounts/check/v4-2023-04-27`,
 `/backend-api/checkout_pricing_config/configs/{country}` with `/backend-anon/`
 and `US` unsupported-country fallbacks, and `/backend-api/promo_campaign/check_coupon`
-for `team-1-month-free` and `plus-1-month-free`). `account_view` projects
+for `team-1-month-free`, `plus-1-month-free`, `plus-3-months-50-pct-off`, and
+`plus-2-months-50-pct-off`). `account_view` projects
 ready-to-render regional currency labels, Plus and Business monthly quotes,
 promotional eligibility states, and sanitized error diagnostics without
 overwriting previously confirmed snapshots on subsequent query failures.

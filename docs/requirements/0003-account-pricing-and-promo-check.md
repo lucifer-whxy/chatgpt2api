@@ -80,18 +80,20 @@ Uses [`../../CONTEXT.md`](../../CONTEXT.md) terms (`Upstream Account`,
 ## Backend Modules and Interfaces
 
 - `OpenAIBackendAPI.get_account_pricing_snapshot(account_id, *, timeout_secs)`:
-  1. Reads `/backend-api/me` (falling back to `cf-ipcountry` / `US`) to resolve
-     the 2-letter billing country code.
+  1. Reads `/cdn-cgi/trace` (`loc=`) and `/backend-api/me` (falling back to
+     `cf-ipcountry` / `US`) to resolve the 2-letter billing country code for the
+     account's active egress.
   2. Reads `/backend-api/accounts/check/v4-2023-04-27` to obtain account
-     feature gates (such as `pricing_rollout_gate` and `plus_intro_offer` flags).
+     feature gates.
   3. Reads `/backend-api/checkout_pricing_config/configs/{country}` (falling
      back to `/backend-anon/checkout_pricing_config/configs/{country}` and then
      `US` if a country configuration is unavailable) to extract currency,
      Plus monthly price, Business standard/premium monthly seat prices, and
      regional promo definitions.
-  4. Reads `/backend-api/promo_campaign/check_coupon?coupon=team-1-month-free&is_coupon_from_query_param=false`
-     (and best-effort `plus-1-month-free`) to determine account-level coupon
-     eligibility (`eligible`, `redeemed`, `ineligible`).
+  4. Reads `/backend-api/promo_campaign/check_coupon` for `team-1-month-free`,
+     `plus-1-month-free`, `plus-3-months-50-pct-off`, and
+     `plus-2-months-50-pct-off` to determine account-level coupon eligibility
+     (`eligible`, `redeemed`, `ineligible`).
 - `AccountService.refresh_account_pricing(account_ids, progress_id=..., finalize_progress=...)`:
   Uses `account_processing_slot()`, `ensure_access_token`, per-account active
   guard, and credential/operation CAS checks before persisting `pricing_snapshot`,

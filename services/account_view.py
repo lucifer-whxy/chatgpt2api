@@ -332,6 +332,8 @@ def _valid_pricing_snapshot(raw: object) -> dict[str, Any] | None:
         "plus_promo_state": plus_promo_state,
         "plus_promo_kind": _text(raw.get("plus_promo_kind")).lower(),
         "plus_promo_amount": _finite_amount(raw.get("plus_promo_amount")),
+        "plus_promo_coupon": _text(raw.get("plus_promo_coupon")).lower()[:64],
+        "plus_promo_raw_state": _text(raw.get("plus_promo_raw_state")).lower()[:64],
         "business_monthly_amount": business_amount,
         "business_monthly_tax": _text(raw.get("business_monthly_tax")).lower(),
         "business_premium_monthly_amount": _finite_amount(raw.get("business_premium_monthly_amount")),
@@ -383,6 +385,13 @@ def _pricing_summary_badge(snapshot: dict[str, Any]) -> tuple[str, PresentationT
     if business_eligible:
         return f"{country} · Business 首月免费", "success"
     if plus_eligible:
+        kind = snapshot["plus_promo_kind"]
+        if kind == "free_1m":
+            return f"{country} · Plus 首月免费", "success"
+        if kind == "intro_3m":
+            return f"{country} · Plus 3个月半价", "success"
+        if kind == "intro_2m":
+            return f"{country} · Plus 2个月半价", "success"
         return f"{country} · Plus 优惠", "success"
     return f"{country} · 标准价", "info"
 
@@ -456,26 +465,35 @@ def _pricing(account: dict[str, Any], credential_lifecycle: dict[str, Any]) -> d
     plus_promo_state = snapshot["plus_promo_state"]
     plus_promo_kind = snapshot["plus_promo_kind"]
     plus_promo_amount = snapshot["plus_promo_amount"]
+    plus_coupon = snapshot["plus_promo_coupon"]
+    coupon_suffix = f" ({plus_coupon})" if plus_coupon else ""
     if plus_promo_state == "eligible":
         if plus_promo_kind == "free_1m":
             plus_label = f"首月免费（原价 {base_plus}）"
-            plus_promo_label = "符合首月免费"
-        elif plus_promo_kind in {"intro_3m", "intro_12m"} and plus_promo_amount is not None:
-            months = "3" if plus_promo_kind == "intro_3m" else "12"
+            plus_promo_label = f"符合首月免费{coupon_suffix}"
+        elif plus_promo_kind in {"intro_2m", "intro_3m", "intro_12m"} and plus_promo_amount is not None:
+            months = {"intro_2m": "2", "intro_3m": "3", "intro_12m": "12"}[plus_promo_kind]
             offer_money = _format_money(plus_promo_amount, currency, symbol, exponent)
             plus_label = f"{offer_money}/月（前 {months} 个月，原价 {base_plus}）"
-            plus_promo_label = f"符合 {months} 个月优惠"
+            discount_text = "半价" if plus_promo_kind in {"intro_2m", "intro_3m"} else "优惠"
+            plus_promo_label = f"符合 {months} 个月{discount_text}{coupon_suffix}"
         else:
             plus_label = base_plus
-            plus_promo_label = "符合优惠"
+            plus_promo_label = f"符合优惠{coupon_suffix}"
         plus_promo_tone: PresentationTone = "success"
     elif plus_promo_state == "redeemed":
         plus_label = base_plus
-        plus_promo_label = "已兑换过优惠"
+        plus_promo_label = f"已兑换过优惠{coupon_suffix}"
         plus_promo_tone = "neutral"
     else:
+        plus_raw_reason = snapshot["plus_promo_raw_state"]
+        plus_reason_suffix = (
+            f" ({plus_coupon or 'plus'} · {plus_raw_reason})"
+            if plus_raw_reason and plus_raw_reason not in {"not_eligible", "ineligible"}
+            else ""
+        )
         plus_label = base_plus
-        plus_promo_label = "无优惠"
+        plus_promo_label = f"无优惠{plus_reason_suffix}"
         plus_promo_tone = "neutral"
 
     base_business = (

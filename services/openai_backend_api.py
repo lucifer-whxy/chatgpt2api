@@ -741,6 +741,47 @@ class OpenAIBackendAPI:
             except Exception:
                 pass
 
+    def _detect_exit_country(self, *, timeout_secs: float = 10.0) -> str:
+        """Read Cloudflare's real-time exit country code for the current session egress."""
+        headers = dict(getattr(self.session, "headers", None) or {})
+        headers.pop("Authorization", None)
+        headers.update({
+            "Accept": "text/plain,*/*;q=0.8",
+            "Referer": "https://chatgpt.com/",
+        })
+        response = None
+        try:
+            response = self.session.request(
+                "GET",
+                self.base_url + "/cdn-cgi/trace",
+                headers=headers,
+                timeout=timeout_secs,
+                allow_redirects=False,
+                stream=True,
+            )
+            if int(response.status_code) != 200:
+                return ""
+            chunks = bytearray()
+            for chunk in response.iter_content(chunk_size=16 * 1024):
+                chunks.extend(chunk)
+                if len(chunks) > 32 * 1024:
+                    return ""
+            text = chunks.decode("utf-8", "replace")
+            for line in text.splitlines():
+                if line.startswith("loc="):
+                    loc = line.partition("=")[2].strip().upper()
+                    if re.fullmatch(r"[A-Z]{2}", loc) and loc not in {"XX", "T1"}:
+                        return loc
+            return ""
+        except Exception:
+            return ""
+        finally:
+            if response is not None:
+                try:
+                    response.close()
+                except Exception:
+                    pass
+
     def get_account_pricing_snapshot(
         self,
         account_id: str = "",
@@ -758,14 +799,16 @@ class OpenAIBackendAPI:
                 raise TimeoutError("查询套餐与优惠超时")
             return min(15.0, remaining)
 
+        trace_country = self._detect_exit_country(timeout_secs=min(10.0, step_timeout()))
         me_payload, me_headers = self._request_pricing_json(
             "/backend-api/me",
             account_id,
             timeout_secs=step_timeout(),
         )
         raw_country = str(
-            (me_payload or {}).get("country")
+            trace_country
             or me_headers.get("cf-ipcountry")
+            or (me_payload or {}).get("country")
             or "US"
         ).strip().upper()
         country = raw_country if re.fullmatch(r"[A-Z]{2}", raw_country) else "US"
@@ -867,35 +910,65 @@ class OpenAIBackendAPI:
         )
         business_promo_state, business_promo_raw_state = self._parse_coupon_state(team_coupon_payload)
 
-        try:
-            plus_coupon_payload, _ = self._request_pricing_json(
-                "/backend-api/promo_campaign/check_coupon?coupon=plus-1-month-free&is_coupon_from_query_param=false",
-                resolved_account_id,
-                timeout_secs=step_timeout(),
-                allow_not_found=True,
-            )
-        except InvalidAccessTokenError:
-            raise
-        except Exception:
-            plus_coupon_payload = None
-        plus_coupon_state, _ = (
-            self._parse_coupon_state(plus_coupon_payload)
-            if plus_coupon_payload is not None
-            else ("ineligible", "")
-        )
+        def check_optional_coupon(slug: str) -> tuple[str, str]:
+            try:
+                coupon_payload, _ = self._request_pricing_json(
+                    f"/backend-api/promo_campaign/check_coupon?coupon={slug}&is_coupon_from_query_param=false",
+                    resolved_account_id,
+                    timeout_secs=step_timeout(),
+                    allow_not_found=True,
+                )
+            except InvalidAccessTokenError:
+                raise
+            except Exception:
+                return "ineligible", ""
+            return self._parse_coupon_state(coupon_payload) if coupon_payload is not None else ("ineligible", "")
+
         promos_cfg = currency_cfg.get("promos")
         promos_cfg = promos_cfg if isinstance(promos_cfg, dict) else {}
+        half_plus_amount = round(plus_monthly_amount * 0.5, minor_unit_exponent)
+
         plus_promo_state = "ineligible"
         plus_promo_kind = ""
         plus_promo_amount: float | None = None
+        plus_promo_coupon = ""
+        plus_promo_raw_state = ""
 
-        if plus_coupon_state == "eligible":
+        free_1m_state, free_1m_raw = check_optional_coupon("plus-1-month-free")
+        half_3m_state, half_3m_raw = check_optional_coupon("plus-3-months-50-pct-off")
+        half_2m_state, half_2m_raw = (
+            ("ineligible", "")
+            if free_1m_state == "eligible" or half_3m_state == "eligible"
+            else check_optional_coupon("plus-2-months-50-pct-off")
+        )
+
+        intro_3m = promos_cfg.get("plus_intro_offer_3m")
+        intro_12m = promos_cfg.get("plus_intro_offer_12m")
+        configured_3m_amount = (
+            self._parse_non_negative_amount(intro_3m.get("amount"))
+            if isinstance(intro_3m, dict) and intro_3m.get("enabled") is True and str(intro_3m.get("type") or "").lower() == "value"
+            else None
+        )
+
+        if free_1m_state == "eligible":
             plus_promo_state = "eligible"
             plus_promo_kind = "free_1m"
             plus_promo_amount = 0.0
+            plus_promo_coupon = "plus-1-month-free"
+            plus_promo_raw_state = free_1m_raw
+        elif half_3m_state == "eligible":
+            plus_promo_state = "eligible"
+            plus_promo_kind = "intro_3m"
+            plus_promo_amount = configured_3m_amount if configured_3m_amount is not None else half_plus_amount
+            plus_promo_coupon = "plus-3-months-50-pct-off"
+            plus_promo_raw_state = half_3m_raw
+        elif half_2m_state == "eligible":
+            plus_promo_state = "eligible"
+            plus_promo_kind = "intro_2m"
+            plus_promo_amount = half_plus_amount
+            plus_promo_coupon = "plus-2-months-50-pct-off"
+            plus_promo_raw_state = half_2m_raw
         else:
-            intro_3m = promos_cfg.get("plus_intro_offer_3m")
-            intro_12m = promos_cfg.get("plus_intro_offer_12m")
             has_intro_3m_gate = any("plus_intro" in f and "12m" not in f for f in features)
             has_intro_12m_gate = any("plus_intro" in f and "12m" in f for f in features)
             if has_intro_3m_gate and isinstance(intro_3m, dict) and intro_3m.get("enabled") is True:
@@ -910,9 +983,24 @@ class OpenAIBackendAPI:
                     plus_promo_state = "eligible"
                     plus_promo_kind = "intro_12m"
                     plus_promo_amount = offer_amount
-            elif plus_coupon_state == "redeemed":
+            elif half_3m_state == "redeemed":
+                plus_promo_state = "redeemed"
+                plus_promo_kind = "intro_3m"
+                plus_promo_coupon = "plus-3-months-50-pct-off"
+                plus_promo_raw_state = half_3m_raw
+            elif half_2m_state == "redeemed":
+                plus_promo_state = "redeemed"
+                plus_promo_kind = "intro_2m"
+                plus_promo_coupon = "plus-2-months-50-pct-off"
+                plus_promo_raw_state = half_2m_raw
+            elif free_1m_state == "redeemed":
                 plus_promo_state = "redeemed"
                 plus_promo_kind = "free_1m"
+                plus_promo_coupon = "plus-1-month-free"
+                plus_promo_raw_state = free_1m_raw
+            else:
+                plus_promo_coupon = "plus-3-months-50-pct-off"
+                plus_promo_raw_state = half_3m_raw
 
         return {
             "country": country,
@@ -924,6 +1012,8 @@ class OpenAIBackendAPI:
             "plus_promo_state": plus_promo_state,
             "plus_promo_kind": plus_promo_kind,
             "plus_promo_amount": plus_promo_amount,
+            "plus_promo_coupon": plus_promo_coupon,
+            "plus_promo_raw_state": plus_promo_raw_state,
             "business_monthly_amount": business_monthly_amount,
             "business_monthly_tax": business_monthly_tax,
             "business_premium_monthly_amount": business_premium_monthly_amount,
